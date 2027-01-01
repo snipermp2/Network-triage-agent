@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""
+review.py - isolate flagged files, then let a human decide on each one.
+
+    python review.py findings.csv --root C:\\Lab
+    python review.py findings.csv findings_ransomware.csv --root C:\\Lab
+
+For LAB machines only. A file is isolated only if ALL of these are true:
+    - the finding is about this computer
+    - the file is inside the --root folder you chose
+    - its SHA-256 still matches the finding
+Isolating = moving it to a holding folder under a harmless name. Nothing is ever deleted,
+every step is logged, and only a person can restore a file.
+"""
+import argparse
+import csv
+import getpass
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOLDING = Path.home() / "lateral_hunt_quarantine"
+WAITING, MALICIOUS, RESTORED, SKIPPED = (
+    "Isolated - needs review", "Malicious - kept isolated", "Safe - restored", "NOT isolated")
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class Quarantine:
+    """Moves files in and out of the holding folder and keeps the records."""
+
+    def __init__(self, folder):
+        self.folder = Path(folder).resolve()
+        self.folder.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.folder, 0o700)
+        self.index = self.folder / "records.json"
+        self.records = json.loads(self.index.read_text("utf-8")) if self.index.exists() else []
+
+    def save(self, record, action):
+        temp = self.index.with_suffix(".tmp")
+        temp.write_text(json.dumps(self.records, indent=2), "utf-8")
+        temp.replace(self.index)
+        line = {"time_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "reviewer": getpass.getuser(), "action": action,
+                "file": record["original_path"], "sha256": record["sha256"],
+                "note": record.get("note", "")}
+        with (self.folder / "audit_log.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(line) + "\n")
+
+    def why_not(self, finding, root):
+        """Return the reason a file must not be touched, or '' if it may be isolated."""
+        path = Path(finding["path"])
+        here = socket.gethostname().lower().split(".")[0]
+        if finding["host"].lower().split(".")[0] != here:
+            return f"file is on another computer ({finding['host']})"
+        if path.is_symlink():
+            return "path is a shortcut (symlink), check it by hand"
+        if not path.is_file():
+            return "file not found, it may have moved again"
+        if not path.resolve().is_relative_to(root):
+            return f"outside the allowed folder {root}"
+        try:
+            if sha256(path) != finding["sha256"]:
+                return "file has changed since it was flagged"
+        except OSError as e:
+            return f"cannot read file: {e.strerror}"
+        return ""
+
+    def isolate(self, finding, root):
+        """Isolate one file. Returns its record, or None if a human already decided on it."""
+        for old in self.records:
+            if (old["original_path"], old["sha256"]) == (finding["path"], finding["sha256"]):
+                if old["status"] == RESTORED:
+                    return None             # a person already called this exact file safe
+                if old["status"] in (WAITING, MALICIOUS) and not Path(finding["path"]).exists():
+                    return None             # already in the holding folder
+        record = {"id": uuid.uuid4().hex, "original_path": finding["path"],
+                  "sha256": finding["sha256"], "host": finding["host"],
+                  "score": finding["score"], "reasons": finding["reasons"],
+                  "account": finding["account"], "origin_ip": finding["origin_ip"],
+                  "status": SKIPPED, "note": self.why_not(finding, root)}
+        if record["note"]:
+            return record
+        source = Path(finding["path"])
+        record.update(status=WAITING, mode=source.stat().st_mode & 0o777,
+                      held_as=str(self.folder / (record["id"] + ".quarantine")))
+        # Record first, then move, so a crash can never lose track of a file
+        self.records.append(record)
+        self.save(record, "isolating")
+        try:
+            shutil.move(source, record["held_as"])
+            os.chmod(record["held_as"], 0o400)      # read-only, cannot be run
+            self.save(record, "isolated")
+        except OSError as e:
+            record.update(status=SKIPPED, note=f"could not move it: {e.strerror}. Is it running?")
+            self.save(record, "isolation failed")
+        return record
+
+    def mark_malicious(self, record, note=""):
+        record.update(status=MALICIOUS, note=note)
+        self.save(record, "marked malicious")
+
+    def restore(self, record, note=""):
+        target, held = Path(record["original_path"]), Path(record["held_as"])
+        if target.exists():
+            raise OSError("Another file is now at the original location. Nothing was changed.")
+        if sha256(held) != record["sha256"]:
+            raise OSError("The isolated copy has changed. Nothing was restored.")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(held, 0o600)
+        shutil.move(held, target)
+        os.chmod(target, record["mode"])
+        record.update(status=RESTORED, note=note)
+        self.save(record, "marked safe and restored")
+
+
+def read_findings(paths):
+    """Read either findings file and merge repeats of the same file."""
+    merged = {}
+    for path in paths:
+        with open(path, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                item = {"path": row.get("current_path") or row.get("program", ""),
+                        "host": row.get("found_on") or row.get("host", ""),
+                        "sha256": row["sha256"], "score": int(row["score"]),
+                        "reasons": row["reasons"], "account": row["account"],
+                        "origin_ip": row["origin_ip"]}
+                key = (item["host"], item["path"], item["sha256"])
+                if key in merged:
+                    merged[key]["reasons"] += "; " + item["reasons"]
+                    merged[key]["score"] = max(merged[key]["score"], item["score"])
+                else:
+                    merged[key] = item
+    return sorted(merged.values(), key=lambda x: -x["score"])
+
+
+def open_folder(folder):
+    """Open a folder in the file manager. Never opens the suspicious file itself."""
+    if not Path(folder).is_dir():
+        raise OSError(f"Folder not found on this computer: {folder}")
+    if sys.platform == "win32":
+        os.startfile(folder)
+    else:
+        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(folder)])
+
+
+def show_window(q, records):
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    win = tk.Tk()
+    win.title("Flagged files - human review")
+    win.geometry("980x620")
+    heading = tk.Label(win, font=("", 14, "bold"), anchor="w", padx=12, pady=10)
+    heading.pack(fill="x")
+
+    table = ttk.Treeview(win, columns=("score", "status", "path"), show="headings", height=9)
+    for col, title, width in (("score", "Score", 60), ("status", "Status", 210),
+                              ("path", "Original location", 680)):
+        table.heading(col, text=title)
+        table.column(col, width=width, anchor="w", stretch=col == "path")
+    table.pack(fill="both", expand=True, padx=12)
+
+    box = tk.Frame(win, padx=12, pady=8)
+    box.pack(fill="x")
+    values, links = {}, {}
+    for i, name in enumerate(("Original folder", "Isolated in", "Why flagged", "Account",
+                              "Origin address", "SHA-256", "Note")):
+        tk.Label(box, text=name, width=14, anchor="nw", fg="#555").grid(row=i, column=0, sticky="nw")
+        values[name] = tk.Label(box, anchor="w", justify="left", wraplength=800)
+        values[name].grid(row=i, column=1, sticky="w", pady=1)
+
+    def guarded(action):
+        try:
+            action()
+        except OSError as e:
+            messagebox.showerror("Could not do that", str(e))
+        refresh()
+
+    for name in ("Original folder", "Isolated in"):
+        values[name].config(fg="#0645ad", cursor="hand2")
+        values[name].bind("<Button-1>", lambda _, n=name: links.get(n)
+                          and guarded(lambda: open_folder(links[n])))
+
+    tk.Label(box, text="Your notes", width=14, anchor="w", fg="#555").grid(row=7, column=0)
+    note = tk.Entry(box, width=90)
+    note.grid(row=7, column=1, sticky="w", pady=4)
+
+    def current():
+        picked = table.selection()
+        return records[int(picked[0])] if picked else None
+
+    def show(_=None):
+        rec = current()
+        if not rec:
+            return
+        links["Original folder"] = str(Path(rec["original_path"]).parent)
+        links["Isolated in"] = str(q.folder) if rec["status"] in (WAITING, MALICIOUS) else ""
+        for name, text in (("Original folder", links["Original folder"]),
+                           ("Isolated in", links["Isolated in"] or "-"),
+                           ("Why flagged", rec["reasons"]), ("Account", rec["account"]),
+                           ("Origin address", rec["origin_ip"]), ("SHA-256", rec["sha256"]),
+                           ("Note", rec["note"] or "-")):
+            values[name].config(text=text)
+        bad.config(state="normal" if rec["status"] == WAITING else "disabled")
+        safe.config(state="normal" if rec["status"] in (WAITING, MALICIOUS) else "disabled")
+
+    def refresh():
+        waiting = sum(x["status"] == WAITING for x in records)
+        heading.config(text=f"{waiting} isolated file(s) waiting for your decision")
+        for i, rec in enumerate(records):
+            table.item(str(i), values=(rec["score"], rec["status"], rec["original_path"]))
+        show()
+
+    def on_bad():
+        guarded(lambda: q.mark_malicious(current(), note.get().strip()))
+        note.delete(0, "end")
+
+    def on_safe():
+        rec = current()
+        if messagebox.askyesno("Restore this file?", "Put this file back where it can be used?\n\n"
+                               + rec["original_path"], default="no", icon="warning"):
+            guarded(lambda: q.restore(rec, note.get().strip()))
+            note.delete(0, "end")
+
+    def copy_hash():
+        if current():
+            win.clipboard_clear()
+            win.clipboard_append(current()["sha256"])
+
+    bar = tk.Frame(win, padx=12, pady=10)
+    bar.pack(fill="x")
+    bad = tk.Button(bar, text="Malicious: keep isolated", command=on_bad)
+    safe = tk.Button(bar, text="Safe: restore file", command=on_safe)
+    for button in (bad, safe, tk.Button(bar, text="Copy hash", command=copy_hash)):
+        button.pack(side="left", padx=(0, 8))
+
+    table.bind("<<TreeviewSelect>>", show)
+    for i, _ in enumerate(records):
+        table.insert("", "end", iid=str(i))
+    table.selection_set("0")
+    refresh()
+    win.lift()
+    win.mainloop()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Isolate flagged files for human review.")
+    parser.add_argument("findings", nargs="+", type=Path)
+    parser.add_argument("--root", required=True, type=Path,
+                        help="lab folder; files outside it are never touched")
+    parser.add_argument("--holding", type=Path, default=HOLDING)
+    parser.add_argument("--no-window", action="store_true", help="isolate and print only")
+    args = parser.parse_args()
+
+    root = args.root.resolve()
+    if not root.is_dir():
+        sys.exit(f"Folder not found: {root}")
+    if root == Path(root.anchor):
+        sys.exit("--root cannot be a whole drive. Choose a lab folder.")
+    for name in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)"):
+        if os.environ.get(name) and root.is_relative_to(Path(os.environ[name]).resolve()):
+            sys.exit("--root cannot be a Windows system folder. Choose a lab folder.")
+    if args.holding.resolve().is_relative_to(root):
+        sys.exit("The holding folder must be outside --root.")
+    for path in args.findings:
+        if not path.exists():
+            sys.exit(f"File not found: {path}")
+
+    q = Quarantine(args.holding)
+    skipped = []
+    for finding in read_findings(args.findings):
+        record = q.isolate(finding, root)
+        if record and record["status"] == SKIPPED:
+            skipped.append(record)
+    # Show everything still undecided, including files left over from earlier runs
+    records = [x for x in q.records if x["status"] in (WAITING, MALICIOUS)] + skipped
+    for x in records:
+        print(f"[{x['score']}] {x['status']}: {x['original_path']}"
+              + (f"  ({x['note']})" if x["note"] else ""))
+    if not records:
+        print("Nothing to review.")
+    elif not args.no_window:
+        try:
+            show_window(q, records)
+        except Exception as e:
+            if type(e).__name__ not in ("TclError", "ModuleNotFoundError"):
+                raise
+            sys.exit(f"Could not open the window ({e}).\nOn Kali: sudo apt install python3-tk")
+
+
+if __name__ == "__main__":
+    main()
