@@ -1,0 +1,212 @@
+"""
+Automated tests. Run from this folder with:   python3 -m unittest -v
+Everything uses fake log rows or tiny harmless text files in a temporary folder.
+"""
+import contextlib
+import io
+import socket
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+
+import collector
+import lateral_hunt as lh
+import review
+
+START = lh.parse_time("2027-01-01T02:00:00Z")
+IPS = {"a": "10.0.0.1", "b": "10.0.0.2", "c": "10.0.0.3", "d": "10.0.0.4"}
+
+
+def at(minutes):
+    return START + timedelta(minutes=minutes)
+
+
+def file_event(minute, host, action, path, old="", kind="exe", sha="f" * 64):
+    return {"timestamp": at(minute), "host": host, "host_ip": IPS[host], "user": "user1",
+            "logon_id": "0x1", "action": action, "path": path, "old_path": old,
+            "sha256": sha, "true_type": kind}
+
+
+def flow(minute, src, dst, port=445):
+    return {"timestamp": at(minute), "src_ip": IPS[src], "src_port": 50000,
+            "dst_ip": IPS[dst], "dst_port": port, "bytes": 1_000_000}
+
+
+def approve(src, dst, port=445):
+    return {"src_ip": IPS[src], "dst_ip": IPS[dst], "dst_port": port, "purpose": "test"}
+
+
+def renames(count, seconds_apart, ending, folders=4, program=r"C:\Apps\tool.exe"):
+    """One program renaming files at a steady pace by adding an ending to each name."""
+    rows = []
+    for i in range(count):
+        path = rf"D:\Share{i % folders}\file{i}.docx"
+        rows.append({"timestamp": START + timedelta(seconds=i * seconds_apart), "host": "a",
+                     "host_ip": IPS["a"], "user": "user1", "logon_id": "0x1",
+                     "process_path": program, "process_sha256": "e" * 64, "action": "rename",
+                     "path": path + ending, "old_path": path, "command": ""})
+    return rows
+
+
+class DemoTests(unittest.TestCase):
+    """The built-in demo: catch the attack, ignore the harmless activity."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        folder = Path(temp.name) / "logs"
+        with contextlib.redirect_stdout(io.StringIO()):
+            lh.make_demo(folder)
+        self.logs = {name: lh.load(folder, name) for name in lh.COLUMNS}
+
+    def test_attack_found_and_harmless_ignored(self):
+        findings, _ = lh.hunt(self.logs["file_events.csv"], self.logs["logons.csv"],
+                              self.logs["flows.csv"], self.logs["approved_flows.csv"])
+        self.assertEqual({f["found_on"] for f in findings}, {"file-01", "db-01"})
+        self.assertEqual({f["original_name"] for f in findings}, {"toolkit_v2.exe"})
+        self.assertEqual({f["origin_ip"] for f in findings}, {"10.0.1.7"})
+
+    def test_ransomware_found_and_harmless_ignored(self):
+        findings = lh.hunt_ransomware(self.logs["process_activity.csv"],
+                                      self.logs["logons.csv"], self.logs["file_events.csv"])
+        self.assertEqual([f["program"] for f in findings], [r"C:\Temp\update1.log"])
+
+
+class ApprovedPathTests(unittest.TestCase):
+    """Gap 4: an approved path must not hide a disguised file."""
+
+    def hunt(self, name, kind="exe"):
+        events = [file_event(0, "a", "download", r"C:\Lab\tool.exe", kind=kind),
+                  file_event(5, "b", "create", name, kind=kind)]
+        return lh.hunt(events, [], [flow(4, "a", "b")], [approve("a", "b")])[0]
+
+    def test_wrong_type_is_flagged(self):
+        self.assertEqual(len(self.hunt(r"C:\Lab\notes.txt")), 1)
+
+    def test_system_name_in_wrong_folder_is_flagged(self):
+        self.assertEqual(len(self.hunt(r"C:\Lab\svchost.exe")), 1)
+
+    def test_ordinary_deployment_is_ignored(self):
+        self.assertEqual(self.hunt(r"C:\Lab\setup.exe"), [])
+
+
+class NoDownloadRecordTests(unittest.TestCase):
+    """Gap 5: suspicious spread counts even if nobody logged a download."""
+
+    def test_disguised_file_on_two_hosts_is_flagged(self):
+        events = [file_event(0, "a", "create", r"C:\Lab\svchost.exe"),
+                  file_event(5, "b", "create", r"C:\Lab\svchost.exe")]
+        found, _ = lh.hunt(events, [], [flow(4, "a", "b")], [])
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["first_seen_on"], "a")
+        self.assertEqual(found[0]["downloaded_on"], "")
+
+    def test_ordinary_name_spreading_to_many_hosts_is_flagged(self):
+        events = [file_event(i * 5, h, "create", r"C:\Lab\tool.exe") for i, h in enumerate("abcd")]
+        flows = [flow(i * 5 - 1, "a", h) for i, h in enumerate("abcd") if h != "a"]
+        self.assertEqual(len(lh.hunt(events, [], flows, [])[0]), 3)
+
+    def test_normal_windows_file_everywhere_is_ignored(self):
+        events = [file_event(i, h, "create", r"C:\Windows\System32\svchost.exe")
+                  for i, h in enumerate("abcd")]
+        self.assertEqual(lh.hunt(events, [], [], [])[0], [])
+
+    def test_shared_document_is_ignored(self):
+        events = [file_event(i, h, "create", r"C:\Docs\doc1.pdf", kind="pdf")
+                  for i, h in enumerate("abcd")]
+        self.assertEqual(lh.hunt(events, [], [], [])[0], [])
+
+    def test_file_on_one_host_is_ignored(self):
+        events = [file_event(0, "a", "create", r"C:\Lab\svchost.exe"),
+                  file_event(1, "a", "rename", r"C:\Lab\update1.log", r"C:\Lab\svchost.exe")]
+        self.assertEqual(lh.hunt(events, [], [], [])[0], [])
+
+
+class RansomwareSpeedTests(unittest.TestCase):
+    """Gap 6: slow encryption."""
+
+    def hunt(self, rows):
+        return lh.hunt_ransomware(rows, [], [])
+
+    def test_fast_is_flagged(self):
+        self.assertEqual(len(self.hunt(renames(40, 1, ".locked"))), 1)
+
+    def test_one_file_every_ten_seconds_is_flagged(self):
+        self.assertEqual(len(self.hunt(renames(40, 10, ".locked"))), 1)
+
+    def test_one_file_every_two_minutes_is_flagged(self):
+        self.assertEqual(len(self.hunt(renames(40, 120, ".locked"))), 1)
+
+    def test_log_rotation_is_ignored(self):
+        for seconds in (1, 60):
+            for ending in (".1", ".gz", ".bak"):
+                with self.subTest(ending=ending, seconds=seconds):
+                    self.assertEqual(self.hunt(renames(40, seconds, ending)), [])
+
+    def test_slow_ordinary_saving_is_ignored(self):
+        rows = renames(40, 60, "")
+        for row in rows:
+            row.update(action="modify", old_path="")
+        self.assertEqual(self.hunt(rows), [])
+
+
+class ReviewTests(unittest.TestCase):
+    """Isolation must be careful, and only a person can undo it."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name).resolve()
+        self.root = base / "lab"
+        self.root.mkdir()
+        self.file = self.root / "svchost.exe"
+        self.file.write_text("harmless test")
+        self.q = review.Quarantine(base / "holding")
+        self.finding = {"path": str(self.file), "host": socket.gethostname(), "score": 60,
+                        "sha256": review.sha256(self.file), "reasons": "test",
+                        "account": "user1", "origin_ip": IPS["a"]}
+
+    def test_isolate_then_restore(self):
+        record = self.q.isolate(self.finding, self.root)
+        self.assertEqual(record["status"], review.WAITING)
+        self.assertFalse(self.file.exists())
+        self.q.restore(record)
+        self.assertEqual(self.file.read_text(), "harmless test")
+        self.assertIsNone(self.q.isolate(self.finding, self.root))   # the decision is remembered
+
+    def test_refuses_changed_file(self):
+        self.file.write_text("changed")
+        self.assertEqual(self.q.isolate(self.finding, self.root)["status"], review.SKIPPED)
+        self.assertTrue(self.file.exists())
+
+    def test_refuses_file_outside_root(self):
+        other = self.root / "other"
+        other.mkdir()
+        self.assertEqual(self.q.isolate(self.finding, other)["status"], review.SKIPPED)
+        self.assertTrue(self.file.exists())
+
+    def test_refuses_other_computer(self):
+        self.finding["host"] = "some-other-host"
+        self.assertEqual(self.q.isolate(self.finding, self.root)["status"], review.SKIPPED)
+        self.assertTrue(self.file.exists())
+
+    def test_restore_never_overwrites(self):
+        record = self.q.isolate(self.finding, self.root)
+        self.file.write_text("new file")
+        with self.assertRaises(OSError):
+            self.q.restore(record)
+        self.assertEqual(self.file.read_text(), "new file")
+
+
+class CollectorTests(unittest.TestCase):
+    def test_rename_and_modify_are_recognized(self):
+        before = {"/lab/a.exe": "1", "/lab/b.txt": "2"}
+        now = {"/lab/c.exe": "1", "/lab/b.txt": "3"}
+        self.assertEqual(sorted(collector.compare(before, now, None)),
+                         [("modify", "/lab/b.txt", "", "3"),
+                          ("rename", "/lab/c.exe", "/lab/a.exe", "1")])
+
+
+if __name__ == "__main__":
+    unittest.main()
