@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""
+collector.py - scan a lab folder and write file_events.csv for lateral_hunt.py.
+
+    python collector.py C:\\Lab --out lab_logs              # scan once
+    python collector.py C:\\Lab --out lab_logs --watch 10   # rescan every 10 s, Ctrl+C stops
+
+Each scan hashes every file and compares it with the previous scan:
+    same hash, old path gone, new path -> rename
+    new file marked as from the internet, or inside --downloads -> download
+    any other new file -> create            same path, new hash -> modify
+It only reads files. It never opens, runs or changes them.
+"""
+import argparse
+import csv
+import json
+import os
+import socket
+import sys
+import time
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+from lateral_hunt import COLUMNS
+from review import sha256
+
+# The first bytes of a file reveal its real type, whatever its name says
+SIGNATURES = [(b"MZ", "exe"), (b"\x7fELF", "elf"), (b"PK\x03\x04", "zip"), (b"%PDF", "pdf"),
+              (b"\x89PNG", "png"), (b"\xff\xd8\xff", "jpg"), (b"Rar!", "rar"),
+              (b"7z\xbc\xaf\x27\x1c", "7z")]
+
+
+def true_type(path):
+    with open(path, "rb") as f:
+        start = f.read(8)
+    kind = next((name for magic, name in SIGNATURES if start.startswith(magic)), "")
+    # Linux programs have no extension and .jpeg is a normal spelling: don't call those a mismatch
+    if kind == "elf" and path.suffix.lower() in ("", ".so", ".elf", ".bin", ".o"):
+        return ""
+    return "" if kind == "jpg" and path.suffix.lower() == ".jpeg" else kind
+
+
+def from_internet(path):
+    """Browsers tag downloads: Zone.Identifier on Windows, an extended attribute on Linux."""
+    try:
+        if sys.platform == "win32":
+            with open(f"{path}:Zone.Identifier", encoding="utf-8", errors="ignore") as f:
+                text = f.read()
+            return "ZoneId=3" in text or "ZoneId=4" in text
+        return "user.xdg.origin.url" in os.listxattr(path)
+    except (OSError, AttributeError):
+        return False
+
+
+def owner(path):
+    try:
+        return path.owner()
+    except Exception:           # not supported on Windows in older Python versions
+        return "unknown"
+
+
+def my_ip():
+    """This machine's address on its main network. Connecting UDP sends no data."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("192.0.2.1", 9))
+            return s.getsockname()[0]
+        except OSError:
+            return "127.0.0.1"
+
+
+def scan(root, skip, max_bytes):
+    """Return ({path: hash}, number of files that could not be read or were too big)."""
+    files, missed = {}, 0
+    for folder, subfolders, names in os.walk(root):
+        subfolders[:] = [d for d in subfolders if (Path(folder) / d).resolve() != skip]
+        for name in names:
+            path = Path(folder) / name
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                if path.stat().st_size > max_bytes:
+                    missed += 1
+                    continue
+                files[str(path)] = sha256(path)
+            except OSError:
+                missed += 1
+    return files, missed
+
+
+def compare(before, now, downloads):
+    """Turn two scans into events: [(action, path, old_path, hash)]."""
+    gone = defaultdict(list)
+    for path, digest in before.items():
+        if path not in now:
+            gone[digest].append(path)
+    events = []
+    for path, digest in now.items():
+        if path in before:
+            if before[path] != digest:
+                events.append(("modify", path, "", digest))
+        elif gone[digest]:
+            events.append(("rename", path, gone[digest].pop(0), digest))
+        elif from_internet(path) or (downloads and Path(path).is_relative_to(downloads)):
+            events.append(("download", path, "", digest))
+        else:
+            events.append(("create", path, "", digest))
+    return events
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Record file activity in a lab folder.")
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--out", type=Path, default=Path("lab_logs"))
+    parser.add_argument("--downloads", type=Path, help="treat new files in this folder as downloads")
+    parser.add_argument("--watch", type=int, metavar="SECONDS")
+    parser.add_argument("--max-mb", type=int, default=500, help="skip files bigger than this")
+    args = parser.parse_args()
+    root, out = args.root.resolve(), args.out.resolve()
+    downloads = args.downloads.resolve() if args.downloads else None
+    if not root.is_dir():
+        sys.exit(f"Folder not found: {root}")
+    if downloads and not downloads.is_relative_to(root):
+        sys.exit("--downloads must be inside the folder being scanned.")
+    if args.watch is not None and args.watch < 1:
+        sys.exit("--watch must be 1 or more seconds.")
+
+    out.mkdir(parents=True, exist_ok=True)
+    for name, columns in COLUMNS.items():       # empty logs so the hunt can run right away
+        if name != "process_activity.csv" and not (out / name).exists():
+            with (out / name).open("w", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerow(columns.split())
+
+    host, ip = socket.gethostname(), my_ip()
+    state = out / f"snapshot_{host}.json"
+    saved = json.loads(state.read_text("utf-8")) if state.exists() else {}
+    if saved and saved["root"] != str(root):
+        sys.exit(f"{out} already tracks {saved['root']}. Use a different --out folder.")
+    before = saved.get("files", {})
+    try:
+        while True:
+            now, missed = scan(root, out, args.max_mb * 1_000_000)
+            stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            events = compare(before, now, downloads)
+            with (out / "file_events.csv").open("a", newline="", encoding="utf-8") as f:
+                for action, path, old, digest in events:
+                    try:
+                        kind = true_type(Path(path))
+                    except OSError:
+                        kind = ""
+                    # Logon ID stays blank: a folder scan cannot see who was logged on
+                    csv.writer(f).writerow([stamp, host, ip, owner(Path(path)), "", action,
+                                            path, old, digest, kind])
+            state.write_text(json.dumps({"root": str(root), "files": now}), "utf-8")
+            before = now
+            print(f"{stamp}  {len(now)} files, {len(events)} change(s)"
+                  + (f", {missed} skipped" if missed else ""), flush=True)
+            if args.watch is None:
+                break
+            time.sleep(args.watch)
+    except KeyboardInterrupt:
+        print("Stopped.")
+
+
+if __name__ == "__main__":
+    main()
