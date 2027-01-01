@@ -1,5 +1,4 @@
-# Network-triage-agent
-This Agent will identify potential harmful lateral movement on a Lateral Movement Hunter
+Lateral Movement Hunter
 
 A Python threat-hunting tool that finds downloaded files that were renamed and moved between computers, spots ransomware-like behavior, and isolates flagged files until a person reviews them.
 
@@ -22,11 +21,13 @@ What it detects
 
 Behavior	MITRE ATT&CK
 Downloaded file later seen on another host	T1105, T1570
+Suspicious file spreading between hosts with no download record	T1570
+Disguised file sent over an approved path	T1021, T1036
 Renamed file, or a vague name	T1036, T1036.003
 Windows system name in the wrong folder	T1036.005
 File content that does not match its extension	T1036.008
 File-sharing or remote-access traffic not on the approved list	T1021
-One program rapidly changing many files	T1486
+One program changing many files, quickly or over an hour	T1486
 Commands that delete backups or disable recovery	T1490
 
 Quick start
@@ -50,6 +51,12 @@ python3 collector.py ~/lab --out lab_logs --downloads ~/lab/Downloads
 python3 lateral_hunt.py hunt lab_logs
 python3 review.py findings.csv --root ~/lab
 
+Tests
+
+python3 -m unittest -v
+
+The tests check that simulated attacks are caught, harmless activity is ignored, and isolation refuses unsafe moves.
+
 Safety design
 
 • Human in the loop: only a person can mark a file safe and restore it.
@@ -61,9 +68,10 @@ Safety design
 Known limitations
 
 • Editing or zipping a file changes its hash and breaks the trail.
-• Files with no download record are not tracked for lateral movement.
-• Slow encryption can stay under the ransomware threshold.
-• Activity over approved paths scores lower, so misuse of them could be missed.
+• A file with no download record is only tracked once it appears on a second host.
+• Encryption slower than about 20 files an hour can stay under the ransomware threshold.
+• Ordinary-looking files sent over approved paths score lower, so some misuse could be missed.
+• Ransomware that adds a routine ending such as .bak scores lower.
 • Logon IDs identify an account session, not the person using it.
 • The collector cannot see logon IDs or network traffic; those logs must be added separately.
 • The ransomware check needs a separate process_activity.csv log.
