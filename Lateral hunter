@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""
+lateral_hunt.py - find downloaded files that were renamed and moved between hosts,
+and programs that behave like ransomware.
+
+Detection only, not antivirus: it reads CSV logs and reports. It never blocks, deletes
+or opens the suspicious files, and never touches the network.
+Python 3.9+, standard library only.
+
+    python lateral_hunt.py demo                 # create fake logs in ./sample_logs
+    python lateral_hunt.py hunt sample_logs     # analyze them, write findings.csv
+
+Input files (CSV with a header row; use one time zone, ideally UTC, throughout):
+    file_events.csv     timestamp,host,host_ip,user,logon_id,action,path,old_path,sha256,true_type
+                        action = download | rename | create
+                        true_type = type from file content (exe, zip, pdf...), blank if unknown
+    logons.csv          timestamp,host,user,logon_id,logon_type,src_ip
+    flows.csv           timestamp,src_ip,src_port,dst_ip,dst_port,bytes
+    approved_flows.csv  src_ip,dst_ip,dst_port,purpose      (your "has a purpose" list)
+    process_activity.csv  OPTIONAL, turns on the ransomware check:
+                        timestamp,host,host_ip,user,logon_id,process_path,process_sha256,
+                        action,path,old_path,command
+                        action = modify | rename | create | delete | command
+                        For "command" rows, process_path is the program that launched it.
+"""
+import argparse
+import csv
+import re
+import sys
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from ipaddress import ip_address
+from pathlib import Path, PureWindowsPath
+
+# ---------- Settings to tune ----------
+WINDOW = timedelta(minutes=10)      # max gap between a flow and the file's arrival
+MIN_FLOW_BYTES = 10_000             # ignore flows too small to be a file copy
+ALERT_SCORE = 50                    # findings below this are not reported
+
+# Ransomware check
+BURST_WINDOW = timedelta(seconds=60)
+BURST_FILES = 20                    # different files changed by one program in the window
+BURST_FOLDERS = 3                   # different folders touched in the window
+NOTE_FOLDERS = 3                    # same new text file dropped in this many folders
+NOTE_TYPES = {".txt", ".html", ".hta", ".rtf"}
+# Commands that remove backups or turn off Windows recovery
+RECOVERY_TAMPERING = re.compile(
+    r"vssadmin.*(delete|resize)\s+shadow|shadowcopy.*delete|win32_shadowcopy.*(delete|remove)"
+    r"|wbadmin.*delete|bcdedit.*(recoveryenabled.*no|ignoreallfailures)", re.I)
+
+# Ports commonly used to copy files or run commands on another machine
+MOVE_PORTS = {21: "FTP", 22: "SSH/SCP", 135: "RPC", 139: "NetBIOS", 445: "SMB",
+              3389: "RDP", 5985: "WinRM", 5986: "WinRM-TLS"}
+
+# Trusted Windows names and the folders they belong in
+SYSTEM_NAMES = {
+    "svchost.exe": ("c:\\windows\\system32", "c:\\windows\\syswow64"),
+    "lsass.exe": ("c:\\windows\\system32",),
+    "services.exe": ("c:\\windows\\system32",),
+    "csrss.exe": ("c:\\windows\\system32",),
+    "explorer.exe": ("c:\\windows", "c:\\windows\\syswow64"),
+}
+VAGUE_NAME = re.compile(
+    r"^(update|setup|temp|tmp|data|file|new|test|doc|document|backup|log|install|misc)"
+    r"[\s_\-]?\d*$|^[0-9a-f]{8,}$|^.{1,2}$", re.I)
+PROGRAM_EXTENSIONS = {"exe", "dll", "scr", "com", "sys"}
+ZIP_EXTENSIONS = {"zip", "docx", "xlsx", "pptx", "jar"}     # Office files are ZIPs inside
+
+COLUMNS = {
+    "file_events.csv": "timestamp host host_ip user logon_id action path old_path sha256 true_type",
+    "logons.csv": "timestamp host user logon_id logon_type src_ip",
+    "flows.csv": "timestamp src_ip src_port dst_ip dst_port bytes",
+    "approved_flows.csv": "src_ip dst_ip dst_port purpose",
+    "process_activity.csv": "timestamp host host_ip user logon_id process_path process_sha256 "
+                            "action path old_path command",
+}
+
+
+# ---------- Loading ----------
+def parse_time(text):
+    """ISO timestamp to UTC. A time with no zone is treated as UTC."""
+    t = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t.astimezone(timezone.utc)
+
+
+def load(folder, name):
+    """Read a CSV, check its columns, convert types, and report any bad rows."""
+    path = folder / name
+    if not path.exists():
+        if name == "process_activity.csv":
+            return None
+        sys.exit(f"Missing file: {path}")
+    good, bad = [], 0
+    with path.open(newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        missing = set(COLUMNS[name].split()) - set(reader.fieldnames or [])
+        if missing:
+            sys.exit(f"{name} is missing columns: {', '.join(sorted(missing))}")
+        for row in reader:
+            try:
+                row = {k: (v or "").strip() for k, v in row.items() if k}
+                if "timestamp" in row:
+                    row["timestamp"] = parse_time(row["timestamp"])
+                for col in ("src_port", "dst_port", "bytes"):
+                    if col in row:
+                        row[col] = int(row[col])
+                for col in ("host", "logon_id", "action", "sha256", "true_type", "process_sha256"):
+                    if col in row:
+                        row[col] = row[col].lower()
+                good.append(row)
+            except (ValueError, AttributeError):
+                bad += 1
+    if bad:
+        print(f"WARNING: skipped {bad} unreadable row(s) in {name}", file=sys.stderr)
+    return sorted(good, key=lambda r: r["timestamp"]) if "timestamp" in COLUMNS[name] else good
+
+
+# ---------- Detection ----------
+def name_reasons(path, true_type):
+    """Explain why a file name looks wrong. Returns [(points, reason, MITRE ID)]."""
+    p = PureWindowsPath(path)
+    ext = p.suffix.lower().lstrip(".")
+    found = []
+    homes = SYSTEM_NAMES.get(p.name.lower())
+    if homes and str(p.parent).lower() not in homes:
+        found.append((30, f"system name '{p.name}' in the wrong folder", "T1036.005"))
+    if VAGUE_NAME.match(p.stem):
+        found.append((15, f"vague name '{p.name}'", "T1036"))
+    if true_type:
+        same = (ext == true_type
+                or (true_type == "exe" and ext in PROGRAM_EXTENSIONS)
+                or (true_type == "zip" and ext in ZIP_EXTENSIONS))
+        if not same:
+            found.append((25, f"content is {true_type} but extension is .{ext or '(none)'}",
+                          "T1036.008"))
+    return found
+
+
+def is_internal(ip):
+    try:
+        return ip_address(ip).is_private
+    except ValueError:
+        return False
+
+
+def find_logon(logons, event):
+    """Logon IDs are per-host and get reused, so take the latest one before the event."""
+    matches = [l for l in logons if l["host"] == event["host"]
+               and l["logon_id"] == event["logon_id"] and l["timestamp"] <= event["timestamp"]]
+    return matches[-1] if matches else None
+
+
+def find_origin(logons, download):
+    """Where the chain began: the remote address behind the download session,
+    or the downloading machine itself if the user was logged on locally."""
+    logon = find_logon(logons, download)
+    try:
+        if logon and not ip_address(logon["src_ip"]).is_loopback:
+            return logon["src_ip"], "remote logon to the downloading host"
+    except ValueError:
+        pass        # blank or "-" source address
+    if logon:
+        return download["host_ip"], "downloading host; no remote source in its logon record"
+    return download["host_ip"], "downloading host; no logon record, so origin is unconfirmed"
+
+
+def find_flow(flows, src_ip, arrival):
+    """Closest earlier flow, in either direction (a file can be pushed or pulled)."""
+    pair = {src_ip, arrival["host_ip"]}
+    matches = [f for f in flows if {f["src_ip"], f["dst_ip"]} == pair
+               and f["dst_port"] in MOVE_PORTS and f["bytes"] >= MIN_FLOW_BYTES
+               and timedelta(0) <= arrival["timestamp"] - f["timestamp"] <= WINDOW]
+    return matches[-1] if matches else None
+
+
+def hunt(events, logons, flows, approved):
+    """Follow each hash: download -> rename -> first appearance on another host."""
+    ok_flows = {(a["src_ip"], a["dst_ip"], a["dst_port"]) for a in approved}
+    unapproved = [f for f in flows if f["dst_port"] in MOVE_PORTS
+                  and f["bytes"] >= MIN_FLOW_BYTES
+                  and is_internal(f["src_ip"]) and is_internal(f["dst_ip"])
+                  and (f["src_ip"], f["dst_ip"], f["dst_port"]) not in ok_flows]
+    by_hash = defaultdict(list)
+    for e in events:
+        if e["sha256"]:
+            by_hash[e["sha256"]].append(e)
+
+    findings = []
+    for sha, history in by_hash.items():
+        download = next((e for e in history if e["action"] == "download"), None)
+        if not download:
+            continue
+        after = [e for e in history if e["timestamp"] >= download["timestamp"]]
+        rename = next((e for e in after if e["action"] == "rename"), None)
+
+        # First time the same content shows up on each other host
+        arrivals = {}
+        for e in after:
+            if e["host"] != download["host"]:
+                arrivals.setdefault(e["host"], e)
+
+        for event in list(arrivals.values()) or [rename or download]:
+            moved = event["host"] != download["host"]
+            reasons = [(0, "file was downloaded", "T1105")]
+            if rename:
+                old = PureWindowsPath(rename["old_path"]).name
+                new = PureWindowsPath(rename["path"]).name
+                reasons.append((20, f"renamed '{old}' to '{new}'", "T1036.003"))
+            # The file may have been renamed again since: judge both names, report the latest
+            latest = [e for e in after if e["host"] == event["host"] and e["path"]][-1]
+            reasons += max((name_reasons(e["path"], e["true_type"]) for e in (event, latest)),
+                           key=lambda found: sum(x[0] for x in found))
+
+            # The file may have hopped through several hosts: try the most recent first
+            flow = None
+            if moved:
+                reasons.append((20, "same hash appeared on another host", "T1570"))
+                earlier = [e for e in after if e["timestamp"] <= event["timestamp"]
+                           and e["host"] != event["host"]]
+                for prev in reversed(earlier):
+                    flow = find_flow(flows, prev["host_ip"], event)
+                    if flow:
+                        break
+                if flow and (flow["src_ip"], flow["dst_ip"], flow["dst_port"]) not in ok_flows:
+                    port = flow["dst_port"]
+                    reasons.append((25, f"{MOVE_PORTS[port]} traffic with no approved purpose",
+                                    "T1021"))
+                elif flow:
+                    reasons.append((-30, "traffic is on the approved list", ""))
+
+            score = max(0, min(100, sum(r[0] for r in reasons)))
+            if score < ALERT_SCORE:
+                continue
+            logon = find_logon(logons, event)
+            origin_ip, origin_basis = find_origin(logons, download)
+            findings.append({
+                "score": score,
+                "time_utc": event["timestamp"].isoformat(),
+                "origin_ip": origin_ip,
+                "origin_basis": origin_basis,
+                "account": event["user"],
+                "logon_id": event["logon_id"],
+                "logon_type": logon["logon_type"] if logon else "no matching logon",
+                "logon_source_ip": logon["src_ip"] if logon else "",
+                "downloaded_by": download["user"],
+                "downloaded_on": download["host"],
+                "found_on": event["host"],
+                "src_ip": flow["src_ip"] if flow else "",
+                "src_port": flow["src_port"] if flow else "",
+                "dst_ip": flow["dst_ip"] if flow else "",
+                "dst_port": flow["dst_port"] if flow else "",
+                "bytes": flow["bytes"] if flow else "",
+                "original_name": PureWindowsPath(download["path"]).name,
+                "current_path": latest["path"],
+                "sha256": sha,
+                "reasons": "; ".join(r[1] for r in reasons),
+                "mitre": " ".join(sorted({r[2] for r in reasons if r[2]})),
+            })
+    return sorted(findings, key=lambda f: -f["score"]), unapproved
+
+
+def busiest_window(changes):
+    """Return the BURST_WINDOW of events that touched the most different files."""
+    best, best_count, start, counts = [], 0, 0, defaultdict(int)
+    target = [(e["old_path"] or e["path"]).lower() for e in changes]
+    for end, event in enumerate(changes):
+        counts[target[end]] += 1
+        while event["timestamp"] - changes[start]["timestamp"] > BURST_WINDOW:
+            counts[target[start]] -= 1
+            if not counts[target[start]]:
+                del counts[target[start]]
+            start += 1
+        if len(counts) > best_count:
+            best, best_count = changes[start:end + 1], len(counts)
+    return best, best_count
+
+
+def hunt_ransomware(activity, logons, file_events):
+    """Score each program on each host by what it did, not by a virus signature."""
+    groups = defaultdict(list)
+    for e in activity:
+        groups[(e["host"], e["process_sha256"] or e["process_path"].lower())].append(e)
+    downloads = {}
+    for e in file_events:
+        if e["action"] == "download" and e["sha256"]:
+            downloads.setdefault(e["sha256"], e)
+
+    findings = []
+    for (host, _), history in groups.items():
+        first, reasons = history[0], []
+        changes = [e for e in history if e["action"] in ("modify", "rename", "delete")]
+        burst, count = busiest_window(changes)
+
+        if count >= BURST_FILES:
+            seconds = int((burst[-1]["timestamp"] - burst[0]["timestamp"]).total_seconds())
+            reasons.append((25, f"changed {count} files in {seconds} seconds", "T1486"))
+            folders = {str(PureWindowsPath(e["path"]).parent).lower() for e in burst}
+            if len(folders) >= BURST_FOLDERS:
+                reasons.append((10, f"worked through {len(folders)} folders", "T1486"))
+
+            # report.docx -> report.docx.locked, the same ending on nearly every file
+            endings = defaultdict(int)
+            for e in burst:
+                old, new = e["old_path"].lower(), e["path"].lower()
+                if e["action"] == "rename" and old and new.startswith(old + "."):
+                    endings[new[len(old):]] += 1
+            if endings:
+                ending, hits = max(endings.items(), key=lambda x: x[1])
+                if hits >= 0.8 * count:
+                    reasons.append((30, f"added '{ending}' to {hits} file names", "T1486"))
+
+        notes = defaultdict(set)
+        for e in history:
+            p = PureWindowsPath(e["path"])
+            if e["action"] == "create" and p.suffix.lower() in NOTE_TYPES:
+                notes[p.name].add(str(p.parent).lower())
+        for name, folders in notes.items():
+            if len(folders) >= NOTE_FOLDERS:
+                reasons.append((20, f"dropped '{name}' in {len(folders)} folders"
+                                    " (possible ransom note)", "T1486"))
+                break
+
+        tamper = next((e["command"] for e in history if e["action"] == "command"
+                       and RECOVERY_TAMPERING.search(e["command"])), None)
+        if tamper:
+            reasons.append((50, f"tried to disable recovery: {tamper}", "T1490"))
+
+        # A bad name or a download only adds weight; without bad behavior it is no finding
+        if not reasons:
+            continue
+        reasons += name_reasons(first["process_path"], "exe")
+        download = downloads.get(first["process_sha256"])
+        if download:
+            reasons.append((15, f"program was downloaded on {download['host']} as "
+                                f"'{PureWindowsPath(download['path']).name}'", "T1105"))
+
+        score = min(100, sum(x[0] for x in reasons))
+        if score < ALERT_SCORE:
+            continue
+        logon = find_logon(logons, first)
+        origin_ip, origin_basis = find_origin(logons, download or first)
+        if not download:
+            origin_basis = origin_basis.replace("downloading host", "host it ran on")
+        findings.append({
+            "score": score,
+            "first_seen_utc": first["timestamp"].isoformat(),
+            "last_seen_utc": history[-1]["timestamp"].isoformat(),
+            "host": host,
+            "host_ip": first["host_ip"],
+            "origin_ip": origin_ip,
+            "origin_basis": origin_basis,
+            "account": first["user"],
+            "logon_id": first["logon_id"],
+            "logon_source_ip": logon["src_ip"] if logon else "",
+            "program": first["process_path"],
+            "sha256": first["process_sha256"],
+            "files_changed": len({(e["old_path"] or e["path"]).lower() for e in changes}),
+            "reasons": "; ".join(x[1] for x in reasons),
+            "mitre": " ".join(sorted({x[2] for x in reasons})),
+        })
+    return sorted(findings, key=lambda f: -f["score"])
+
+
+# ---------- Output ----------
+def safe_cell(value):
+    """Stop Excel from running a file name such as '=cmd...' as a formula."""
+    text = str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@") else text
+
+
+def report(findings, unapproved, out):
+    print(f"\n{len(findings)} suspicious file movement(s)\n" + "=" * 60)
+    for f in findings:
+        print(f"\n[{f['score']}/100] {f['original_name']} -> {f['current_path']}")
+        print(f"  Time     : {f['time_utc']}")
+        print(f"  Origin   : {f['origin_ip']}  ({f['origin_basis']})")
+        print(f"  Account  : {f['account']}  (logon ID {f['logon_id']}, type {f['logon_type']},"
+              f" from {f['logon_source_ip'] or 'unknown'})")
+        print(f"  Hosts    : {f['downloaded_on']} -> {f['found_on']}")
+        if f["dst_port"]:
+            print(f"  Network  : {f['src_ip']}:{f['src_port']} -> {f['dst_ip']}:{f['dst_port']}"
+                  f"  ({f['bytes']:,} bytes)")
+        else:
+            print("  Network  : no matching flow")
+        print(f"  Why      : {f['reasons']}")
+        print(f"  MITRE    : {f['mitre']}")
+    print(f"\n{len(unapproved)} internal flow(s) with no approved purpose\n" + "=" * 60)
+    for f in unapproved:
+        print(f"  {f['timestamp'].isoformat()}  {f['src_ip']}:{f['src_port']} -> "
+              f"{f['dst_ip']}:{f['dst_port']} {MOVE_PORTS[f['dst_port']]}  {f['bytes']:,} bytes")
+    save(findings, out)
+
+
+def save(findings, out):
+    if findings:
+        with out.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=findings[0])
+            writer.writeheader()
+            writer.writerows({k: safe_cell(v) for k, v in f.items()} for f in findings)
+        print(f"\nSaved {out}")
+
+
+def report_ransomware(findings, out):
+    print(f"\n{len(findings)} program(s) behaving like ransomware\n" + "=" * 60)
+    for f in findings:
+        print(f"\n[{f['score']}/100] {f['program']}")
+        print(f"  Time     : {f['first_seen_utc']} to {f['last_seen_utc']}")
+        print(f"  Host     : {f['host']} ({f['host_ip']})")
+        print(f"  Origin   : {f['origin_ip']}  ({f['origin_basis']})")
+        print(f"  Account  : {f['account']}  (logon ID {f['logon_id']},"
+              f" from {f['logon_source_ip'] or 'unknown'})")
+        print(f"  Files    : {f['files_changed']} changed")
+        print(f"  SHA-256  : {f['sha256']}")
+        print(f"  Why      : {f['reasons']}")
+        print(f"  MITRE    : {f['mitre']}")
+    save(findings, out)
+
+
+# ---------- Fake data ----------
+def make_demo(folder):
+    """One attack (two hops, then ransomware behavior) plus several harmless activities."""
+    bad, good, pdf = "a1" * 32, "b2" * 32, "c3" * 32
+    d = "2027-01-01T"
+    data = {
+        "file_events.csv": [
+            # Attack: downloaded, renamed, pushed to a server, then to a second server
+            [d+"02:00:00Z", "WKS-07", "10.0.1.7", "jdoe", "0x3e7a1", "download",
+             r"C:\Users\jdoe\Downloads\toolkit_v2.exe", "", bad, "exe"],
+            [d+"02:04:00Z", "WKS-07", "10.0.1.7", "jdoe", "0x3e7a1", "rename",
+             r"C:\Users\Public\svchost.exe", r"C:\Users\jdoe\Downloads\toolkit_v2.exe", bad, "exe"],
+            [d+"02:10:30Z", "FILE-01", "10.0.2.10", "jdoe", "0x91bc4", "create",
+             r"C:\ProgramData\svchost.exe", "", bad, "exe"],
+            [d+"02:31:00Z", "DB-01", "10.0.2.20", "svc_backup", "0xa77f0", "create",
+             r"C:\Temp\update1.log", "", bad, "exe"],
+            # Approved software deployment
+            [d+"09:00:00Z", "DEPLOY-01", "10.0.2.5", "svc_deploy", "0x11111", "download",
+             r"D:\Packages\agent-5.1.exe", "", good, "exe"],
+            [d+"09:05:00Z", "DEPLOY-01", "10.0.2.5", "svc_deploy", "0x11111", "rename",
+             r"D:\Packages\setup.exe", r"D:\Packages\agent-5.1.exe", good, "exe"],
+            [d+"09:10:20Z", "FILE-01", "10.0.2.10", "svc_deploy", "0x22222", "create",
+             r"C:\Windows\Temp\setup.exe", "", good, "exe"],
+            # Harmless rename that never leaves the workstation
+            [d+"10:00:00Z", "WKS-09", "10.0.1.9", "asmith", "0x33333", "download",
+             r"C:\Users\asmith\Downloads\form_8812.pdf", "", pdf, "pdf"],
+            [d+"10:02:00Z", "WKS-09", "10.0.1.9", "asmith", "0x33333", "rename",
+             r"C:\Users\asmith\Documents\doc1.pdf",
+             r"C:\Users\asmith\Downloads\form_8812.pdf", pdf, "pdf"],
+        ],
+        "logons.csv": [
+            [d+"01:55:00Z", "WKS-07", "jdoe", "0x3e7a1", "2", "127.0.0.1"],
+            [d+"02:09:50Z", "FILE-01", "jdoe", "0x91bc4", "3", "10.0.1.7"],
+            [d+"02:30:10Z", "DB-01", "svc_backup", "0xa77f0", "3", "10.0.2.10"],
+            [d+"08:55:00Z", "DEPLOY-01", "svc_deploy", "0x11111", "5", ""],
+            [d+"09:10:00Z", "FILE-01", "svc_deploy", "0x22222", "3", "10.0.2.5"],
+            [d+"09:50:00Z", "WKS-09", "asmith", "0x33333", "2", "127.0.0.1"],
+        ],
+        "flows.csv": [
+            [d+"02:10:00Z", "10.0.1.7", 50412, "10.0.2.10", 445, 2_400_000],
+            [d+"02:30:20Z", "10.0.2.10", 51877, "10.0.2.20", 445, 2_400_000],
+            [d+"09:10:10Z", "10.0.2.5", 49800, "10.0.2.10", 445, 8_000_000],
+            [d+"10:01:00Z", "10.0.1.9", 52000, "203.0.113.20", 443, 90_000],
+            [d+"11:15:00Z", "10.0.1.9", 52344, "10.0.1.7", 3389, 640_000],
+        ],
+        "approved_flows.csv": [["10.0.2.5", "10.0.2.10", 445, "Software deployment"]],
+    }
+    # Ransomware behavior as log rows only: nothing is encrypted and no such files exist
+    start = parse_time(d + "02:40:00Z")
+    def row(sec, who, action, path="", old="", command=""):
+        return [(start + timedelta(seconds=sec)).isoformat(), *who, action, path, old, command]
+    rw = ["DB-01", "10.0.2.20", "svc_backup", "0xa77f0", r"C:\Temp\update1.log", bad]
+    backup = ["FILE-01", "10.0.2.10", "svc_deploy", "0x22222",
+              r"C:\Program Files\Backup\agent.exe", "d4" * 32]
+    photos = ["WKS-09", "10.0.1.9", "asmith", "0x33333",
+              r"C:\Program Files\Photos\photos.exe", "e5" * 32]
+    rows = [row(0, rw, "command", command="vssadmin delete shadows /all /quiet")]
+    for i in range(40):
+        f = rf"D:\Shares\{('HR', 'Finance', 'Ops', 'Legal')[i % 4]}\report{i}.docx"
+        rows.append(row(5 + i, rw, "rename", f + ".locked", f))
+    for dept in ("HR", "Finance", "Ops", "Legal"):
+        rows.append(row(50, rw, "create", rf"D:\Shares\{dept}\README_RESTORE.txt"))
+    for i in range(60):     # harmless: backup software updating many files
+        rows.append(row(30000 + i // 2, backup, "modify", rf"E:\Backup\set{i % 6}\part{i}.bak"))
+    for i in range(30):     # harmless: renaming a folder of photos
+        rows.append(row(31000 + i, photos, "rename", rf"C:\Users\asmith\Pictures\beach{i}.jpg",
+                        rf"C:\Users\asmith\Pictures\IMG_{i}.jpg"))
+    data["process_activity.csv"] = rows
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, rows in data.items():
+        if (folder / name).exists():
+            sys.exit(f"{folder / name} already exists. Choose an empty folder.")
+    for name, rows in data.items():
+        with (folder / name).open("w", newline="", encoding="utf-8") as fh:
+            csv.writer(fh).writerows([COLUMNS[name].split()] + rows)
+    print(f"Fake logs written to {folder}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Hunt for renamed files moving between hosts.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    demo = sub.add_parser("demo", help="create fake sample logs")
+    demo.add_argument("folder", nargs="?", type=Path, default=Path("sample_logs"))
+    run = sub.add_parser("hunt", help="analyze a folder of logs")
+    run.add_argument("folder", type=Path)
+    run.add_argument("-o", "--out", type=Path, default=Path("findings.csv"))
+    args = parser.parse_args()
+    if args.command == "demo":
+        make_demo(args.folder)
+    else:
+        logs = {name: load(args.folder, name) for name in COLUMNS}
+        events, logons = logs["file_events.csv"], logs["logons.csv"]
+        findings, unapproved = hunt(events, logons, logs["flows.csv"], logs["approved_flows.csv"])
+        report(findings, unapproved, args.out)
+        if logs["process_activity.csv"] is None:
+            print("\nRansomware check skipped: no process_activity.csv in this folder")
+        else:
+            report_ransomware(hunt_ransomware(logs["process_activity.csv"], logons, events),
+                              args.out.with_name(args.out.stem + "_ransomware.csv"))
+
+
+if __name__ == "__main__":
+    main()
