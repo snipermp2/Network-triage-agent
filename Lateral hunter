@@ -36,12 +36,16 @@ from pathlib import Path, PureWindowsPath
 WINDOW = timedelta(minutes=10)      # max gap between a flow and the file's arrival
 MIN_FLOW_BYTES = 10_000             # ignore flows too small to be a file copy
 ALERT_SCORE = 50                    # findings below this are not reported
+MANY_HOSTS = 3                      # same file on this many hosts adds points
 
 # Ransomware check
 BURST_WINDOW = timedelta(seconds=60)
-BURST_FILES = 20                    # different files changed by one program in the window
+SLOW_WINDOW = timedelta(hours=1)    # second look, for ransomware that paces itself
+BURST_FILES = 20                    # different files changed by one program in either window
 BURST_FOLDERS = 3                   # different folders touched in the window
 NOTE_FOLDERS = 3                    # same new text file dropped in this many folders
+# Endings that backup and log-rotation tools add all the time, so they count for less
+ROUTINE_ENDINGS = re.compile(r"^\.(\d+|gz|bz2|xz|zip|bak|old|tmp)$")
 NOTE_TYPES = {".txt", ".html", ".hta", ".rtf"}
 # Commands that remove backups or turn off Windows recovery
 RECOVERY_TAMPERING = re.compile(
@@ -174,7 +178,8 @@ def find_flow(flows, src_ip, arrival):
 
 
 def hunt(events, logons, flows, approved):
-    """Follow each hash: download -> rename -> first appearance on another host."""
+    """Follow each hash: download -> rename -> first appearance on another host.
+    Without a download record, start from the first place the file was seen."""
     ok_flows = {(a["src_ip"], a["dst_ip"], a["dst_port"]) for a in approved}
     unapproved = [f for f in flows if f["dst_port"] in MOVE_PORTS
                   and f["bytes"] >= MIN_FLOW_BYTES
@@ -188,20 +193,22 @@ def hunt(events, logons, flows, approved):
     findings = []
     for sha, history in by_hash.items():
         download = next((e for e in history if e["action"] == "download"), None)
-        if not download:
-            continue
-        after = [e for e in history if e["timestamp"] >= download["timestamp"]]
+        start = download or history[0]
+        after = [e for e in history if e["timestamp"] >= start["timestamp"]]
         rename = next((e for e in after if e["action"] == "rename"), None)
 
         # First time the same content shows up on each other host
         arrivals = {}
         for e in after:
-            if e["host"] != download["host"]:
+            if e["host"] != start["host"]:
                 arrivals.setdefault(e["host"], e)
+        if not download and not arrivals:
+            continue        # never downloaded, never moved: not lateral movement
 
-        for event in list(arrivals.values()) or [rename or download]:
-            moved = event["host"] != download["host"]
-            reasons = [(0, "file was downloaded", "T1105")]
+        for event in list(arrivals.values()) or [rename or start]:
+            moved = event["host"] != start["host"]
+            reasons = [(0, "file was downloaded", "T1105") if download else
+                       (0, "no download record, so how it first arrived is unknown", "")]
             if rename:
                 old = PureWindowsPath(rename["old_path"]).name
                 new = PureWindowsPath(rename["path"]).name
@@ -215,6 +222,8 @@ def hunt(events, logons, flows, approved):
             flow = None
             if moved:
                 reasons.append((20, "same hash appeared on another host", "T1570"))
+                if len(arrivals) + 1 >= MANY_HOSTS:
+                    reasons.append((10, f"found on {len(arrivals) + 1} hosts", "T1570"))
                 earlier = [e for e in after if e["timestamp"] <= event["timestamp"]
                            and e["host"] != event["host"]]
                 for prev in reversed(earlier):
@@ -225,6 +234,8 @@ def hunt(events, logons, flows, approved):
                     port = flow["dst_port"]
                     reasons.append((25, f"{MOVE_PORTS[port]} traffic with no approved purpose",
                                     "T1021"))
+                elif flow and any(x[2] in ("T1036.005", "T1036.008") for x in reasons):
+                    reasons.append((10, "disguised file sent over an approved path", "T1021"))
                 elif flow:
                     reasons.append((-30, "traffic is on the approved list", ""))
 
@@ -232,7 +243,9 @@ def hunt(events, logons, flows, approved):
             if score < ALERT_SCORE:
                 continue
             logon = find_logon(logons, event)
-            origin_ip, origin_basis = find_origin(logons, download)
+            origin_ip, origin_basis = find_origin(logons, start)
+            if not download:
+                origin_basis = origin_basis.replace("downloading host", "host where first seen")
             findings.append({
                 "score": score,
                 "time_utc": event["timestamp"].isoformat(),
@@ -242,15 +255,16 @@ def hunt(events, logons, flows, approved):
                 "logon_id": event["logon_id"],
                 "logon_type": logon["logon_type"] if logon else "no matching logon",
                 "logon_source_ip": logon["src_ip"] if logon else "",
-                "downloaded_by": download["user"],
-                "downloaded_on": download["host"],
+                "first_seen_on": start["host"],
+                "downloaded_by": download["user"] if download else "",
+                "downloaded_on": download["host"] if download else "",
                 "found_on": event["host"],
                 "src_ip": flow["src_ip"] if flow else "",
                 "src_port": flow["src_port"] if flow else "",
                 "dst_ip": flow["dst_ip"] if flow else "",
                 "dst_port": flow["dst_port"] if flow else "",
                 "bytes": flow["bytes"] if flow else "",
-                "original_name": PureWindowsPath(download["path"]).name,
+                "original_name": PureWindowsPath(start["old_path"] or start["path"]).name,
                 "current_path": latest["path"],
                 "sha256": sha,
                 "reasons": "; ".join(r[1] for r in reasons),
@@ -259,13 +273,13 @@ def hunt(events, logons, flows, approved):
     return sorted(findings, key=lambda f: -f["score"]), unapproved
 
 
-def busiest_window(changes):
-    """Return the BURST_WINDOW of events that touched the most different files."""
+def busiest_window(changes, window):
+    """Return the stretch of events, no longer than window, that touched the most files."""
     best, best_count, start, counts = [], 0, 0, defaultdict(int)
     target = [(e["old_path"] or e["path"]).lower() for e in changes]
     for end, event in enumerate(changes):
         counts[target[end]] += 1
-        while event["timestamp"] - changes[start]["timestamp"] > BURST_WINDOW:
+        while event["timestamp"] - changes[start]["timestamp"] > window:
             counts[target[start]] -= 1
             if not counts[target[start]]:
                 del counts[target[start]]
@@ -289,11 +303,16 @@ def hunt_ransomware(activity, logons, file_events):
     for (host, _), history in groups.items():
         first, reasons = history[0], []
         changes = [e for e in history if e["action"] in ("modify", "rename", "delete")]
-        burst, count = busiest_window(changes)
+        points = 25
+        burst, count = busiest_window(changes, BURST_WINDOW)
+        if count < BURST_FILES:
+            points = 15         # slower activity is weaker evidence by itself
+            burst, count = busiest_window(changes, SLOW_WINDOW)
 
         if count >= BURST_FILES:
             seconds = int((burst[-1]["timestamp"] - burst[0]["timestamp"]).total_seconds())
-            reasons.append((25, f"changed {count} files in {seconds} seconds", "T1486"))
+            took = f"{seconds} seconds" if seconds < 120 else f"{seconds // 60} minutes"
+            reasons.append((points, f"changed {count} files in {took}", "T1486"))
             folders = {str(PureWindowsPath(e["path"]).parent).lower() for e in burst}
             if len(folders) >= BURST_FOLDERS:
                 reasons.append((10, f"worked through {len(folders)} folders", "T1486"))
@@ -307,7 +326,8 @@ def hunt_ransomware(activity, logons, file_events):
             if endings:
                 ending, hits = max(endings.items(), key=lambda x: x[1])
                 if hits >= 0.8 * count:
-                    reasons.append((30, f"added '{ending}' to {hits} file names", "T1486"))
+                    weight = 10 if ROUTINE_ENDINGS.match(ending) else 30
+                    reasons.append((weight, f"added '{ending}' to {hits} file names", "T1486"))
 
         notes = defaultdict(set)
         for e in history:
@@ -376,7 +396,7 @@ def report(findings, unapproved, out):
         print(f"  Origin   : {f['origin_ip']}  ({f['origin_basis']})")
         print(f"  Account  : {f['account']}  (logon ID {f['logon_id']}, type {f['logon_type']},"
               f" from {f['logon_source_ip'] or 'unknown'})")
-        print(f"  Hosts    : {f['downloaded_on']} -> {f['found_on']}")
+        print(f"  Hosts    : {f['first_seen_on']} -> {f['found_on']}")
         if f["dst_port"]:
             print(f"  Network  : {f['src_ip']}:{f['src_port']} -> {f['dst_ip']}:{f['dst_port']}"
                   f"  ({f['bytes']:,} bytes)")
