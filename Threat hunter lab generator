@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Threat-hunting lab data generator. Creates synthetic logs + harmless dummy files.
+Outputs (under --out): auth.log, conn.log (Zeek-style TSV), audit.log (file events),
+ground_truth.csv, and files/<host>/ with decoy files. Nothing malicious is created."""
+import argparse, csv, hashlib, os, random, shutil
+from datetime import datetime, timedelta
+
+HOSTS = {"ws01": "10.10.10.11", "ws02": "10.10.10.12", "fs01": "10.10.10.20", "dc01": "10.10.10.5"}
+GOOD_USERS = ["alice", "bob", "carol", "svc_backup"]
+BAD_USERS = ["admin", "root", "test", "oracle", "guest"]
+EXT_IPS = ["203.0.113.45", "198.51.100.77", "192.0.2.150", "185.220.101.9"]
+PORTS = {"ssh": 22, "smb": 445, "rdp": 3389, "http": 80, "https": 443}
+DECOYS = [("invoice_2026.pdf.exe", "loader"), ("svchost32.dll", "backdoor"), ("update.tmp", "dropper"),
+          ("report_final.docx.scr", "trojan"), ("backup.zip", "exfil"), ("syscheck.sh", "logic_bomb")]
+MARKER = b"LAB-DECOY-NOT-MALWARE\n"
+
+def ts(t): return t.strftime("%b %d %H:%M:%S")
+def sha(b): return hashlib.sha256(b).hexdigest()
+
+def make_file(path, eicar):
+    body = MARKER + os.urandom(random.randint(64, 512))
+    if eicar:  # built at runtime so the script itself is not flagged
+        body += (r"X5O!P%@AP[4\PZX54(P^)7CC)7}$" + "EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*").encode()
+    with open(path, "wb") as f: f.write(body)
+    return sha(body)
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default="lab_data")
+    ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--scenarios", type=int, default=3)
+    ap.add_argument("--noise", type=int, default=200, help="benign events")
+    ap.add_argument("--eicar", action="store_true", help="embed EICAR test string in decoys")
+    a = ap.parse_args()
+    if a.seed is not None: random.seed(a.seed)
+    shutil.rmtree(a.out, ignore_errors=True)
+    for h in HOSTS: os.makedirs(f"{a.out}/files/{h}", exist_ok=True)
+
+    start = datetime(2027, 1, 1, 8, 0, 0)
+    auth, conn, audit, truth = [], [], [], []
+
+    def add_auth(t, host, ok, user, ip, port=22, label="benign", note=""):
+        pid = random.randint(1000, 30000)
+        if ok: line = f"{ts(t)} {host} sshd[{pid}]: Accepted password for {user} from {ip} port {random.randint(40000,60000)} ssh2"
+        elif user in GOOD_USERS: line = f"{ts(t)} {host} sshd[{pid}]: Failed password for {user} from {ip} port {random.randint(40000,60000)} ssh2"
+        else: line = f"{ts(t)} {host} sshd[{pid}]: Failed password for invalid user {user} from {ip} port {random.randint(40000,60000)} ssh2"
+        auth.append((t, line))
+        truth.append([t.isoformat(), label, "auth_success" if ok else "auth_fail", host, user, ip, port, "", "", note])
+
+    def add_conn(t, src, dst, dport, label="benign", note="", nbytes=None):
+        uid = "C" + "".join(random.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=10))
+        nb = nbytes or random.randint(200, 5000)
+        row = [f"{t.timestamp():.6f}", uid, src, random.randint(40000, 60000), dst, dport, "tcp",
+               f"{random.random()*5:.3f}", nb, random.randint(100, 3000), "SF"]
+        conn.append((t, "\t".join(map(str, row))))
+        truth.append([t.isoformat(), label, "conn", "", "", src, dport, dst, "", note])
+
+    def add_file_evt(t, host, user, action, path, newpath="", h="", label="malicious", note=""):
+        audit.append((t, f"type=FILE msg=audit({t.timestamp():.3f}) host={host} user={user} action={action} path={path} newpath={newpath} sha256={h}"))
+        truth.append([t.isoformat(), label, f"file_{action}", host, user, "", "", "", newpath or path, note])
+
+    t = start
+    for _ in range(a.noise):  # benign baseline
+        t += timedelta(seconds=random.randint(5, 120))
+        h = random.choice(list(HOSTS)); u = random.choice(GOOD_USERS); src = random.choice(list(HOSTS.values()))
+        add_auth(t, h, True, u, src)
+        add_conn(t, src, HOSTS[h], random.choice([22, 443, 80, 445]))
+        if random.random() < 0.3:
+            p = f"/home/{u}/docs/notes_{random.randint(1,99)}.txt"
+            add_file_evt(t, h, u, "create", p, label="benign")
+
+    for n in range(a.scenarios):
+        t = start + timedelta(minutes=random.randint(30, 400))
+        atk = random.choice(EXT_IPS); entry = random.choice(["ws01", "ws02"])
+        kind = random.choice(["ransomware", "logic_bomb", "exfil"])
+        sid = f"S{n+1}-{kind}"
+        for _ in range(random.randint(5, 12)):  # brute force / unauthorized
+            t += timedelta(seconds=random.randint(1, 4))
+            add_auth(t, entry, False, random.choice(BAD_USERS + GOOD_USERS), atk, label=sid, note="brute_force")
+            add_conn(t, atk, HOSTS[entry], 22, label=sid, note="brute_force")
+        t += timedelta(seconds=5)
+        cred = random.choice(GOOD_USERS)
+        add_auth(t, entry, True, cred, atk, label=sid, note="compromised_account")
+        add_conn(t, atk, HOSTS[entry], 22, label=sid, note="initial_access", nbytes=random.randint(5000, 20000))
+        cur = entry
+        for name, role in random.sample(DECOYS, 3):  # drop files
+            t += timedelta(seconds=random.randint(10, 60))
+            p = f"{a.out}/files/{cur}/{name}"; h = make_file(p, a.eicar)
+            add_file_evt(t, cur, cred, "download", f"/tmp/{name}", h=h, note=f"{sid}:{role}")
+            ambiguous = random.choice(["cache.dat", "thumbs.db", "msupdate.bin", "~tmp8841.tmp", "config.sys.bak"])
+            t += timedelta(seconds=random.randint(5, 30))
+            newp = f"{a.out}/files/{cur}/{ambiguous}"
+            os.replace(p, newp)
+            add_file_evt(t, cur, cred, "rename", f"/tmp/{name}", f"/var/tmp/{ambiguous}", h, note=f"{sid}:renamed_ambiguous")
+            for tgt in random.sample([x for x in HOSTS if x != cur], 2):  # lateral movement
+                t += timedelta(seconds=random.randint(10, 90))
+                port = random.choice([445, 22, 3389])
+                add_conn(t, HOSTS[cur], HOSTS[tgt], port, label=sid, note="lateral_movement", nbytes=random.randint(10000, 90000))
+                add_auth(t, tgt, True, cred, HOSTS[cur], port=port, label=sid, note="lateral_auth")
+                shutil.copy(newp, f"{a.out}/files/{tgt}/{ambiguous}")
+                add_file_evt(t, tgt, cred, "copy", f"/var/tmp/{ambiguous}", f"/var/tmp/{ambiguous}", h, note=f"{sid}:lateral_copy")
+                cur = tgt
+        if kind == "ransomware":
+            for i in range(random.randint(8, 15)):
+                t += timedelta(seconds=1)
+                add_file_evt(t, cur, cred, "rename", f"/srv/share/doc{i}.xlsx", f"/srv/share/doc{i}.xlsx.locked", note=f"{sid}:mass_rename")
+            add_file_evt(t, cur, cred, "create", "/srv/share/README_RESTORE.txt", note=f"{sid}:ransom_note")
+        elif kind == "logic_bomb":
+            add_file_evt(t, cur, cred, "create", "/etc/cron.d/syscheck", note=f"{sid}:cron_trigger_2027-01-15T00:00")
+        else:
+            add_conn(t + timedelta(seconds=30), HOSTS[cur], atk, 443, label=sid, note="exfiltration", nbytes=random.randint(5_000_000, 50_000_000))
+
+    def dump(name, rows, header=""):
+        with open(f"{a.out}/{name}", "w") as f:
+            if header: f.write(header)
+            for _, l in sorted(rows, key=lambda r: r[0]): f.write(l + "\n")
+    dump("auth.log", auth); dump("audit.log", audit)
+    dump("conn.log", conn, "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\tproto\tduration\torig_bytes\tresp_bytes\tconn_state\n")
+    with open(f"{a.out}/ground_truth.csv", "w", newline="") as f:
+        w = csv.writer(f); w.writerow(["time", "label", "event", "host", "user", "src_ip", "port", "dst_ip", "file", "note"])
+        w.writerows(sorted(truth))
+    print(f"Done: {len(auth)} auth, {len(conn)} conn, {len(audit)} file events -> {a.out}/")
+
+if __name__ == "__main__": main()
